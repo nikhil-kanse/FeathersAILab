@@ -1,16 +1,34 @@
 package com.feathersailab.sync
 
-/**
- * Legacy offline sync & retry manager.
- * Grown organically over several mobile releases without unit tests.
- * Do not break existing caller expectations when refactoring.
- */
-class LegacySyncManager {
+import java.util.UUID
 
-    private val queue = mutableListOf<SyncEntry>()
-    private val deadLetters = mutableListOf<DeadLetterEntry>()
-    private val cancelledInFlight = mutableSetOf<String>()
-    private val listeners = mutableListOf<SyncListener>()
+/**
+ * Offline sync & retry manager coordinating queue persistence, HTTP transport,
+ * retry backoff, rate limiting, auth pausing, circuit breaking, and listener notifications.
+ *
+ * Supports explicit dependency injection via the primary constructor while preserving
+ * the no-arg constructor backed by [SyncServiceLocator] for backward compatibility.
+ */
+class LegacySyncManager(
+    storage: SyncStorage,
+    private val transport: SyncTransport,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val config: SyncConfig = SyncConfig(),
+    private val payloadNormalizer: PayloadNormalizer = PayloadNormalizer(),
+    private val responseClassifier: SyncResponseClassifier = SyncResponseClassifier(),
+    private val retryPolicy: RetryPolicy = RetryPolicy(config)
+) {
+
+    constructor() : this(
+        storage = ServiceLocatorStorageAdapter,
+        transport = ServiceLocatorTransportAdapter,
+        clock = { SyncServiceLocator.clock() },
+        idGenerator = { SyncServiceLocator.idGenerator() }
+    )
+
+    private val queue = SyncQueue(storage = storage, maxQueueSize = config.maxQueueSize)
+    private val eventDispatcher = SyncEventDispatcher()
 
     var isPausedForAuth: Boolean = false
         private set
@@ -22,31 +40,20 @@ class LegacySyncManager {
         private set
 
     init {
-        val savedPending = SyncServiceLocator.storage.loadPending()
-        for (item in savedPending) {
-            // Reset crashed IN_FLIGHT entries back to PENDING on cold boot
-            if (item.state == EntryState.IN_FLIGHT) {
-                item.state = EntryState.PENDING
-                item.isRetry = true
-            }
-            queue.add(item)
-        }
-        deadLetters.addAll(SyncServiceLocator.storage.loadDeadLetters())
+        queue.recoverFromStorage()
     }
 
     fun addListener(listener: SyncListener) {
-        if (!listeners.contains(listener)) {
-            listeners.add(listener)
-        }
+        eventDispatcher.add(listener)
     }
 
     fun removeListener(listener: SyncListener) {
-        listeners.remove(listener)
+        eventDispatcher.remove(listener)
     }
 
-    fun getPendingEntries(): List<SyncEntry> = queue.map { it.copy() }
+    fun getPendingEntries(): List<SyncEntry> = queue.pendingSnapshot()
 
-    fun getDeadLetterEntries(): List<DeadLetterEntry> = deadLetters.map { it.copy(entry = it.entry.copy()) }
+    fun getDeadLetterEntries(): List<DeadLetterEntry> = queue.deadLetterSnapshot()
 
     fun enqueue(
         entityId: String,
@@ -54,91 +61,24 @@ class LegacySyncManager {
         payload: String?,
         priority: Int = 0
     ): EnqueueResult {
-        if (entityId.isBlank()) {
-            throw IllegalArgumentException("entityId cannot be blank")
-        }
-
-        // Legacy payload normalization quirk:
-        // DELETE allows null/blank; CREATE & UPDATE reject null but coerce whitespace to "{}"
-        val normalizedPayload = if (op == MutationOp.DELETE) {
-            payload
-        } else {
-            if (payload == null) {
-                throw IllegalArgumentException("payload required for $op")
-            }
-            if (payload.isBlank()) "{}" else payload
-        }
-
-        val now = SyncServiceLocator.clock()
-
-        // Coalesce PENDING UPDATE for same entityId in-place (keeps createdAt & position, rotates clientMutationId)
-        if (op == MutationOp.UPDATE) {
-            for (i in queue.indices) {
-                val existing = queue[i]
-                if (existing.entityId == entityId && existing.op == MutationOp.UPDATE && existing.state == EntryState.PENDING) {
-                    existing.payload = normalizedPayload
-                    existing.clientMutationId = SyncServiceLocator.idGenerator()
-                    existing.attempts = 0
-                    existing.isRetry = false
-                    existing.nextAttemptAt = 0L
-                    SyncServiceLocator.storage.savePending(queue)
-                    return EnqueueResult.COALESCED
-                }
-            }
-        }
-
-        // Queue capacity check (50 max)
-        if (queue.size >= 50) {
-            // Evict oldest non-priority (priority <= 0) pending item; never evict priority > 0 or IN_FLIGHT
-            var evictIdx = -1
-            for (i in queue.indices) {
-                if (queue[i].priority <= 0 && queue[i].state == EntryState.PENDING) {
-                    evictIdx = i
-                    break
-                }
-            }
-            if (evictIdx == -1) {
-                return EnqueueResult.REJECTED_FULL
-            }
-            queue.removeAt(evictIdx)
-        }
-
-        val entry = SyncEntry(
-            entryId = SyncServiceLocator.idGenerator(),
-            clientMutationId = SyncServiceLocator.idGenerator(),
+        payloadNormalizer.validateEntityId(entityId)
+        val normalizedPayload = payloadNormalizer.normalize(op, payload)
+        val now = clock()
+        return queue.enqueue(
             entityId = entityId,
             op = op,
-            payload = normalizedPayload,
+            normalizedPayload = normalizedPayload,
             priority = priority,
-            createdAt = now
+            now = now,
+            idGenerator = idGenerator
         )
-        queue.add(entry)
-        SyncServiceLocator.storage.savePending(queue)
-        return EnqueueResult.ENQUEUED
     }
 
-    fun cancel(entryId: String): Boolean {
-        val idx = queue.indexOfFirst { it.entryId == entryId }
-        if (idx == -1) return false
-        val item = queue[idx]
-        return if (item.state == EntryState.PENDING) {
-            queue.removeAt(idx)
-            SyncServiceLocator.storage.savePending(queue)
-            true
-        } else {
-            cancelledInFlight.add(entryId)
-            true
-        }
-    }
+    fun cancel(entryId: String): Boolean = queue.cancel(entryId)
 
     fun onAuthRefreshed() {
         isPausedForAuth = false
-        for (item in queue) {
-            if (item.state == EntryState.PENDING) {
-                item.nextAttemptAt = 0L
-            }
-        }
-        SyncServiceLocator.storage.savePending(queue)
+        queue.resetPendingBackoff()
     }
 
     fun syncNow(): SyncBatchSummary {
@@ -150,153 +90,204 @@ class LegacySyncManager {
                 retried = 0,
                 deadLettered = 0,
                 abortedEarly = true,
-                abortReason = "AUTH_PAUSED"
+                abortReason = SyncAbortReasons.AUTH_PAUSED
             )
         }
 
-        var processed = 0
-        var synced = 0
-        var deduplicated = 0
-        var retried = 0
-        var deadLettered = 0
-        var abortedEarly = false
-        var abortReason: String? = null
-
-        val now = SyncServiceLocator.clock()
-        // Process high-priority items first, preserving FIFO within same priority
-        val candidates = queue
-            .filter { it.state == EntryState.PENDING && it.nextAttemptAt <= now }
-            .sortedByDescending { it.priority }
+        val batch = BatchAccumulator()
+        val candidates = queue.selectReadyCandidates(now = clock())
 
         for (item in candidates) {
-            // Re-check presence in case listener or cancel removed it mid-batch
-            if (!queue.any { it.entryId == item.entryId }) continue
+            if (!queue.contains(item.entryId)) continue
 
-            item.state = EntryState.IN_FLIGHT
-            SyncServiceLocator.storage.savePending(queue)
-            processed++
+            queue.markInFlight(item)
+            batch.processed++
 
-            val req = HttpSyncRequest(
-                clientMutationId = item.clientMutationId,
-                entityId = item.entityId,
-                op = item.op,
-                payload = item.payload,
-                isRetry = item.isRetry
-            )
+            val response = sendSafely(item)
 
-            val resp: HttpSyncResponse = try {
-                SyncServiceLocator.transport.send(req)
-            } catch (ex: Exception) {
-                HttpSyncResponse(statusCode = 0, body = ex.message ?: "NETWORK_ERROR", timedOut = true)
-            }
-
-            // If cancelled while in flight, silently drop without firing callbacks
-            if (cancelledInFlight.remove(item.entryId)) {
-                queue.removeAll { it.entryId == item.entryId }
-                SyncServiceLocator.storage.savePending(queue)
+            if (queue.consumeInFlightCancellation(item.entryId)) {
                 continue
             }
 
-            val currentNow = SyncServiceLocator.clock()
-
-            if (!resp.timedOut && resp.statusCode in 200..299) {
-                queue.removeAll { it.entryId == item.entryId }
-                consecutiveServerFailures = 0
-                lastErrorCode = null
-                SyncServiceLocator.storage.savePending(queue)
-                synced++
-                notifyListeners { it.onItemSynced(item.copy(), false) }
-            } else if (!resp.timedOut && resp.statusCode == 409 && resp.body.contains("ALREADY_APPLIED")) {
-                // Lost-ACK duplicate safeguard: server already applied this clientMutationId
-                queue.removeAll { it.entryId == item.entryId }
-                consecutiveServerFailures = 0
-                lastErrorCode = null
-                SyncServiceLocator.storage.savePending(queue)
-                synced++
-                deduplicated++
-                notifyListeners { it.onItemSynced(item.copy(), true) }
-            } else if (!resp.timedOut && resp.statusCode == 401) {
-                // Auth expired: pause immediately, keep item PENDING without consuming an attempt
-                item.state = EntryState.PENDING
-                isPausedForAuth = true
-                lastErrorCode = 401
-                SyncServiceLocator.storage.savePending(queue)
-                notifyListeners { it.onAuthPaused(item.copy()) }
-                abortedEarly = true
-                abortReason = "AUTH_401"
+            val currentNow = clock()
+            val outcome = responseClassifier.classify(response)
+            if (handleOutcome(item, outcome, currentNow, batch)) {
                 break
-            } else if (!resp.timedOut && resp.statusCode == 429) {
-                // Rate limited: honor Retry-After uncapped if provided; does NOT count against max retries or server failure streak
-                item.state = EntryState.PENDING
-                item.isRetry = true
-                lastErrorCode = 429
-                val delayMs = if (resp.retryAfterSeconds != null && resp.retryAfterSeconds > 0) {
-                    resp.retryAfterSeconds * 1000L
-                } else {
-                    5_000L
-                }
-                item.nextAttemptAt = currentNow + delayMs
-                item.lastError = "HTTP_429"
-                SyncServiceLocator.storage.savePending(queue)
-                retried++
-                notifyListeners { it.onItemRetryScheduled(item.copy(), delayMs, 429) }
-            } else if (!resp.timedOut && resp.statusCode in 400..499) {
-                // Permanent 4xx failure (other than 401, 409 ALREADY_APPLIED, 429)
-                // Does NOT increment consecutiveServerFailures; batch continues
-                queue.removeAll { it.entryId == item.entryId }
-                lastErrorCode = resp.statusCode
-                val dl = DeadLetterEntry(
-                    entry = item.copy(lastError = "HTTP_${resp.statusCode}"),
-                    reason = "CLIENT_ERROR_${resp.statusCode}",
-                    failedAt = currentNow
-                )
-                deadLetters.add(dl)
-                SyncServiceLocator.storage.savePending(queue)
-                SyncServiceLocator.storage.saveDeadLetters(deadLetters)
-                deadLettered++
-                notifyListeners { it.onItemDeadLettered(dl) }
-            } else {
-                // Timeout, network exception, or 5xx server error
-                item.attempts += 1
-                item.isRetry = true
-                lastErrorCode = if (resp.timedOut) null else resp.statusCode
-                consecutiveServerFailures += 1
-
-                // Legacy off-by-one retry policy: MAX_RETRIES = 3 means 1 initial + 3 retries = 4 total attempts
-                if (item.attempts > 3) {
-                    queue.removeAll { it.entryId == item.entryId }
-                    val reason = if (resp.timedOut) "MAX_RETRIES_TIMEOUT" else "MAX_RETRIES_HTTP_${resp.statusCode}"
-                    val dl = DeadLetterEntry(
-                        entry = item.copy(lastError = reason),
-                        reason = reason,
-                        failedAt = currentNow
-                    )
-                    deadLetters.add(dl)
-                    SyncServiceLocator.storage.savePending(queue)
-                    SyncServiceLocator.storage.saveDeadLetters(deadLetters)
-                    deadLettered++
-                    notifyListeners { it.onItemDeadLettered(dl) }
-                } else {
-                    item.state = EntryState.PENDING
-                    val rawDelay = 1_000L * (1L shl (item.attempts - 1))
-                    val delayMs = if (rawDelay > 30_000L) 30_000L else rawDelay
-                    item.nextAttemptAt = currentNow + delayMs
-                    item.lastError = if (resp.timedOut) "TIMEOUT" else "HTTP_${resp.statusCode}"
-                    SyncServiceLocator.storage.savePending(queue)
-                    retried++
-                    notifyListeners { it.onItemRetryScheduled(item.copy(), delayMs, lastErrorCode) }
-                }
-
-                // Circuit-breaker quirk: abort remaining batch on 2nd consecutive server/timeout failure
-                if (consecutiveServerFailures >= 2) {
-                    abortedEarly = true
-                    abortReason = "CIRCUIT_BREAKER"
-                    break
-                }
             }
         }
 
-        return SyncBatchSummary(
+        return batch.toSummary()
+    }
+
+    private fun sendSafely(item: SyncEntry): HttpSyncResponse {
+        val request = HttpSyncRequest(
+            clientMutationId = item.clientMutationId,
+            entityId = item.entityId,
+            op = item.op,
+            payload = item.payload,
+            isRetry = item.isRetry
+        )
+        return try {
+            transport.send(request)
+        } catch (ex: Exception) {
+            HttpSyncResponse(
+                statusCode = 0,
+                body = ex.message ?: DEFAULT_NETWORK_ERROR,
+                timedOut = true
+            )
+        }
+    }
+
+    /**
+     * Handles a classified [SyncOutcome] and returns `true` if the current sync batch should abort early.
+     */
+    private fun handleOutcome(
+        item: SyncEntry,
+        outcome: SyncOutcome,
+        currentNow: Long,
+        batch: BatchAccumulator
+    ): Boolean = when (outcome) {
+        SyncOutcome.Succeeded -> {
+            handleSuccess(item, deduplicated = false, batch = batch)
+            false
+        }
+
+        SyncOutcome.Deduplicated -> {
+            handleSuccess(item, deduplicated = true, batch = batch)
+            false
+        }
+
+        SyncOutcome.AuthExpired -> {
+            handleAuthExpired(item, batch)
+            true
+        }
+
+        is SyncOutcome.RateLimited -> {
+            handleRateLimited(item, outcome.retryAfterSeconds, currentNow, batch)
+            false
+        }
+
+        is SyncOutcome.PermanentClientError -> {
+            handlePermanentClientError(item, outcome.statusCode, currentNow, batch)
+            false
+        }
+
+        is SyncOutcome.TransientFailure -> {
+            handleTransientFailure(item, outcome, currentNow, batch)
+        }
+    }
+
+    private fun handleSuccess(item: SyncEntry, deduplicated: Boolean, batch: BatchAccumulator) {
+        consecutiveServerFailures = 0
+        lastErrorCode = null
+        queue.removeCompleted(item.entryId)
+        batch.synced++
+        if (deduplicated) {
+            batch.deduplicated++
+        }
+        eventDispatcher.notifySynced(item, deduplicated)
+    }
+
+    private fun handleAuthExpired(item: SyncEntry, batch: BatchAccumulator) {
+        item.state = EntryState.PENDING
+        isPausedForAuth = true
+        lastErrorCode = HTTP_UNAUTHORIZED
+        queue.persistPending()
+        eventDispatcher.notifyAuthPaused(item)
+        batch.abort(SyncAbortReasons.AUTH_401)
+    }
+
+    private fun handleRateLimited(
+        item: SyncEntry,
+        retryAfterSeconds: Long?,
+        currentNow: Long,
+        batch: BatchAccumulator
+    ) {
+        item.state = EntryState.PENDING
+        item.isRetry = true
+        lastErrorCode = HTTP_TOO_MANY_REQUESTS
+        val delayMs = retryPolicy.calculateRateLimitDelayMs(retryAfterSeconds)
+        item.nextAttemptAt = currentNow + delayMs
+        item.lastError = "HTTP_$HTTP_TOO_MANY_REQUESTS"
+        queue.persistPending()
+        batch.retried++
+        eventDispatcher.notifyRetryScheduled(item, delayMs, HTTP_TOO_MANY_REQUESTS)
+    }
+
+    private fun handlePermanentClientError(
+        item: SyncEntry,
+        statusCode: Int,
+        currentNow: Long,
+        batch: BatchAccumulator
+    ) {
+        lastErrorCode = statusCode
+        val deadLetter = queue.moveToDeadLetter(
+            entry = item,
+            entryLastError = "HTTP_$statusCode",
+            reason = "CLIENT_ERROR_$statusCode",
+            failedAt = currentNow
+        )
+        batch.deadLettered++
+        eventDispatcher.notifyDeadLettered(deadLetter)
+    }
+
+    private fun handleTransientFailure(
+        item: SyncEntry,
+        outcome: SyncOutcome.TransientFailure,
+        currentNow: Long,
+        batch: BatchAccumulator
+    ): Boolean {
+        item.attempts += 1
+        item.isRetry = true
+        lastErrorCode = if (outcome.timedOut) null else outcome.statusCode
+        consecutiveServerFailures += 1
+
+        if (retryPolicy.isRetryExhausted(item.attempts)) {
+            val reason = if (outcome.timedOut) {
+                "MAX_RETRIES_TIMEOUT"
+            } else {
+                "MAX_RETRIES_HTTP_${outcome.statusCode}"
+            }
+            val deadLetter = queue.moveToDeadLetter(
+                entry = item,
+                entryLastError = reason,
+                reason = reason,
+                failedAt = currentNow
+            )
+            batch.deadLettered++
+            eventDispatcher.notifyDeadLettered(deadLetter)
+        } else {
+            item.state = EntryState.PENDING
+            val delayMs = retryPolicy.calculateBackoffDelayMs(item.attempts)
+            item.nextAttemptAt = currentNow + delayMs
+            item.lastError = if (outcome.timedOut) "TIMEOUT" else "HTTP_${outcome.statusCode}"
+            queue.persistPending()
+            batch.retried++
+            eventDispatcher.notifyRetryScheduled(item, delayMs, lastErrorCode)
+        }
+
+        if (consecutiveServerFailures >= config.circuitBreakerThreshold) {
+            batch.abort(SyncAbortReasons.CIRCUIT_BREAKER)
+            return true
+        }
+        return false
+    }
+
+    private class BatchAccumulator {
+        var processed: Int = 0
+        var synced: Int = 0
+        var deduplicated: Int = 0
+        var retried: Int = 0
+        var deadLettered: Int = 0
+        var abortedEarly: Boolean = false
+        var abortReason: String? = null
+
+        fun abort(reason: String) {
+            abortedEarly = true
+            abortReason = reason
+        }
+
+        fun toSummary(): SyncBatchSummary = SyncBatchSummary(
             processed = processed,
             synced = synced,
             deduplicated = deduplicated,
@@ -307,14 +298,22 @@ class LegacySyncManager {
         )
     }
 
-    private fun notifyListeners(action: (SyncListener) -> Unit) {
-        val snapshot = listeners.toList()
-        for (l in snapshot) {
-            try {
-                action(l)
-            } catch (_: Exception) {
-                // Swallow buggy UI listener exceptions so sync loop never breaks
-            }
-        }
+    private object ServiceLocatorStorageAdapter : SyncStorage {
+        override fun loadPending(): List<SyncEntry> = SyncServiceLocator.storage.loadPending()
+        override fun savePending(entries: List<SyncEntry>) = SyncServiceLocator.storage.savePending(entries)
+        override fun loadDeadLetters(): List<DeadLetterEntry> = SyncServiceLocator.storage.loadDeadLetters()
+        override fun saveDeadLetters(entries: List<DeadLetterEntry>) =
+            SyncServiceLocator.storage.saveDeadLetters(entries)
+    }
+
+    private object ServiceLocatorTransportAdapter : SyncTransport {
+        override fun send(request: HttpSyncRequest): HttpSyncResponse =
+            SyncServiceLocator.transport.send(request)
+    }
+
+    companion object {
+        private const val HTTP_UNAUTHORIZED = 401
+        private const val HTTP_TOO_MANY_REQUESTS = 429
+        private const val DEFAULT_NETWORK_ERROR = "NETWORK_ERROR"
     }
 }
