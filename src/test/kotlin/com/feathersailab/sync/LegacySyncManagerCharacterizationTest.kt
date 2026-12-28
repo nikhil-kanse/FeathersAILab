@@ -1351,4 +1351,275 @@ class LegacySyncManagerCharacterizationTest {
             assertEquals(listOf("e-2"), lateAdded.synced.map { it.first.entityId })
         }
     }
+
+    @Nested
+    @DisplayName("Step 4 Audit Gap Pins (Cross-Agent Review)")
+    inner class AuditGapPins {
+
+        @Test
+        fun `cancelled in-flight 401 does not pause auth and cancelled in-flight 200 does not reset server failure streak`() {
+            val clock = FakeClock(1_000L)
+            val storage = RecordingStorage()
+            lateinit var manager: LegacySyncManager
+            var call = 0
+            val transport = ScriptedTransport { req ->
+                call++
+                when (call) {
+                    1 -> HttpSyncResponse(500, "ERR") // sets consecutiveServerFailures = 1
+                    2 -> {
+                        val id = manager.getPendingEntries().first { it.entityId == req.entityId }.entryId
+                        assertTrue(manager.cancel(id))
+                        HttpSyncResponse(200, "OK") // cancelled before classification -> must NOT reset failure streak
+                    }
+                    else -> {
+                        val id = manager.getPendingEntries().first { it.entityId == req.entityId }.entryId
+                        assertTrue(manager.cancel(id))
+                        HttpSyncResponse(401, "UNAUTHORIZED") // cancelled before classification -> must NOT pause auth
+                    }
+                }
+            }
+            manager = createManager(clock = clock, storage = storage, transport = transport)
+            val listener = RecordingListener()
+            manager.addListener(listener)
+
+            manager.enqueue("e-fail", MutationOp.CREATE, "{}")
+            manager.enqueue("e-cancel-200", MutationOp.CREATE, "{}")
+            manager.enqueue("e-cancel-401", MutationOp.CREATE, "{}")
+
+            val summary = manager.syncNow()
+
+            assertEquals(3, summary.processed)
+            assertEquals(0, summary.synced)
+            assertEquals(1, summary.retried)
+            assertFalse(manager.isPausedForAuth)
+            assertEquals(1, manager.consecutiveServerFailures)
+            assertTrue(listener.synced.isEmpty())
+            assertTrue(listener.authPaused.isEmpty())
+        }
+
+        @Test
+        fun `mid-batch coalescing of a not-yet-processed candidate sends updated payload and rotated clientMutationId`() {
+            val storage = RecordingStorage()
+            val transport = ScriptedTransport { HttpSyncResponse(200, "OK") }
+            val manager = createManager(storage = storage, transport = transport)
+
+            manager.enqueue("e-1", MutationOp.CREATE, """{"step":1}""")
+            manager.enqueue("e-2", MutationOp.UPDATE, """{"v":"stale"}""")
+            val originalMutationId = manager.getPendingEntries()[1].clientMutationId
+
+            manager.addListener(object : SyncListener {
+                override fun onItemSynced(entry: SyncEntry, deduplicated: Boolean) {
+                    if (entry.entityId == "e-1") {
+                        assertEquals(EnqueueResult.COALESCED, manager.enqueue("e-2", MutationOp.UPDATE, """{"v":"fresh"}"""))
+                    }
+                }
+            })
+
+            val summary = manager.syncNow()
+
+            assertEquals(2, summary.synced)
+            assertEquals(2, transport.requests.size)
+            assertEquals("""{"v":"fresh"}""", transport.requests[1].payload)
+            assertNotEquals(originalMutationId, transport.requests[1].clientMutationId)
+        }
+
+        @Test
+        fun `storage is persisted BEFORE success, retry, dead-letter, and auth-paused callbacks fire`() {
+            val storage = RecordingStorage()
+            var mode = 200
+            val transport = ScriptedTransport { HttpSyncResponse(mode) }
+            val manager = createManager(storage = storage, transport = transport)
+            val observedPendingCounts = mutableMapOf<String, Int>()
+            var observedDeadLettersOnCallback = -1
+
+            manager.addListener(object : SyncListener {
+                override fun onItemSynced(entry: SyncEntry, deduplicated: Boolean) {
+                    observedPendingCounts["synced"] = storage.currentPending().size
+                }
+
+                override fun onItemRetryScheduled(entry: SyncEntry, delayMs: Long, statusCode: Int?) {
+                    observedPendingCounts["retried"] = storage.currentPending().count { it.state == EntryState.PENDING }
+                }
+
+                override fun onItemDeadLettered(deadLetter: DeadLetterEntry) {
+                    observedPendingCounts["deadLetterPending"] = storage.currentPending().size
+                    observedDeadLettersOnCallback = storage.currentDeadLetters().size
+                }
+
+                override fun onAuthPaused(entry: SyncEntry) {
+                    observedPendingCounts["authPausedPending"] = storage.currentPending().count { it.state == EntryState.PENDING }
+                }
+            })
+
+            // 1. Success
+            mode = 200
+            manager.enqueue("e-ok", MutationOp.CREATE, "{}")
+            manager.syncNow()
+            assertEquals(0, observedPendingCounts["synced"])
+
+            // 2. Retry (429)
+            mode = 429
+            manager.enqueue("e-429", MutationOp.CREATE, "{}")
+            manager.syncNow()
+            assertEquals(1, observedPendingCounts["retried"])
+            manager.cancel(manager.getPendingEntries().first().entryId)
+
+            // 3. Dead-letter (422)
+            mode = 422
+            manager.enqueue("e-422", MutationOp.CREATE, "{}")
+            manager.syncNow()
+            assertEquals(0, observedPendingCounts["deadLetterPending"])
+            assertEquals(1, observedDeadLettersOnCallback)
+
+            // 4. Auth paused (401)
+            mode = 401
+            manager.enqueue("e-401", MutationOp.CREATE, "{}")
+            manager.syncNow()
+            assertEquals(1, observedPendingCounts["authPausedPending"])
+        }
+
+        @Test
+        fun `MAX_RETRIES dead-letter preserves IN_FLIGHT state and stale nextAttemptAt`() {
+            val clock = FakeClock(10_000L)
+            val storage = RecordingStorage(
+                initialPending = listOf(
+                    SyncEntry(
+                        entryId = "e-max",
+                        clientMutationId = "m-max",
+                        entityId = "order-max",
+                        op = MutationOp.CREATE,
+                        payload = "{}",
+                        createdAt = 1_000L,
+                        state = EntryState.PENDING,
+                        attempts = 3,
+                        nextAttemptAt = 9_500L,
+                        isRetry = true
+                    )
+                )
+            )
+            val transport = ScriptedTransport { HttpSyncResponse(503, "DOWN") }
+            val manager = createManager(clock = clock, storage = storage, transport = transport)
+
+            val summary = manager.syncNow()
+
+            assertEquals(1, summary.deadLettered)
+            val dl = manager.getDeadLetterEntries().single()
+            assertEquals("MAX_RETRIES_HTTP_503", dl.reason)
+            assertEquals(EntryState.IN_FLIGHT, dl.entry.state)
+            assertEquals(9_500L, dl.entry.nextAttemptAt)
+            assertEquals(4, dl.entry.attempts)
+        }
+
+        @Test
+        fun `corrupt persisted negative attempts triggers shl masking and hits 30_000ms backoff cap`() {
+            val clock = FakeClock(1_000L)
+            val storage = RecordingStorage(
+                initialPending = listOf(
+                    SyncEntry(
+                        entryId = "e-corrupt",
+                        clientMutationId = "m-corrupt",
+                        entityId = "order-corrupt",
+                        op = MutationOp.CREATE,
+                        payload = "{}",
+                        createdAt = 500L,
+                        state = EntryState.PENDING,
+                        attempts = -59, // after +1 => -58; (-59) low 6 bits = 5 => 1L shl 5 = 32 => 32_000ms capped to 30_000ms
+                        nextAttemptAt = 0L
+                    )
+                )
+            )
+            val transport = ScriptedTransport { HttpSyncResponse(500, "ERR") }
+            val manager = createManager(clock = clock, storage = storage, transport = transport)
+
+            val summary = manager.syncNow()
+
+            assertEquals(1, summary.retried)
+            val pending = manager.getPendingEntries().single()
+            assertEquals(1_000L + 30_000L, pending.nextAttemptAt)
+        }
+
+        @Test
+        fun `reentrant listener mutating manager state causes listener 2 to observe updated lastErrorCode on retry`() {
+            val clock = FakeClock(1_000L)
+            val storage = RecordingStorage()
+            var call = 0
+            val transport = ScriptedTransport {
+                call++
+                if (call == 1) HttpSyncResponse(503, "TEMP") else HttpSyncResponse(404, "NOT_FOUND")
+            }
+            val manager = createManager(clock = clock, storage = storage, transport = transport)
+            val listener2Codes = mutableListOf<Int?>()
+
+            manager.addListener(object : SyncListener {
+                override fun onItemRetryScheduled(entry: SyncEntry, delayMs: Long, statusCode: Int?) {
+                    if (entry.entityId == "e-1") {
+                        manager.enqueue("e-reentrant", MutationOp.CREATE, "{}")
+                        manager.syncNow()
+                    }
+                }
+            })
+            manager.addListener(object : SyncListener {
+                override fun onItemRetryScheduled(entry: SyncEntry, delayMs: Long, statusCode: Int?) {
+                    listener2Codes.add(statusCode)
+                }
+            })
+
+            manager.enqueue("e-1", MutationOp.CREATE, "{}")
+            manager.syncNow()
+
+            // Legacy re-reads manager.lastErrorCode per listener invocation
+            assertEquals(listOf(404), listener2Codes)
+        }
+
+        @Test
+        fun `validation checks blank entityId before null payload, eviction emits no callback, and non-sync listener throws are swallowed`() {
+            val storage = RecordingStorage()
+            var mode = 422
+            val transport = ScriptedTransport { HttpSyncResponse(mode) }
+            val manager = createManager(storage = storage, transport = transport)
+            val recorder = RecordingListener()
+
+            // Validation order: blank entityId checked before null payload
+            val ex = assertThrows(IllegalArgumentException::class.java) {
+                manager.enqueue("   ", MutationOp.CREATE, null)
+            }
+            assertTrue(ex.message!!.contains("entityId"))
+
+            // Eviction emits no listener callbacks
+            manager.addListener(recorder)
+            repeat(51) { idx ->
+                manager.enqueue("item-$idx", MutationOp.CREATE, "{}")
+            }
+            assertTrue(recorder.synced.isEmpty())
+            assertTrue(recorder.retried.isEmpty())
+            assertTrue(recorder.deadLettered.isEmpty())
+            assertTrue(recorder.authPaused.isEmpty())
+
+            // Throwing listener on dead-letter, retry, and authPaused does not break subsequent listeners
+            val m2 = createManager(storage = RecordingStorage(), transport = transport)
+            val healthy = RecordingListener()
+            m2.addListener(object : SyncListener {
+                override fun onItemDeadLettered(deadLetter: DeadLetterEntry) { throw RuntimeException("boom") }
+                override fun onItemRetryScheduled(entry: SyncEntry, delayMs: Long, statusCode: Int?) { throw RuntimeException("boom") }
+                override fun onAuthPaused(entry: SyncEntry) { throw RuntimeException("boom") }
+            })
+            m2.addListener(healthy)
+
+            mode = 422
+            m2.enqueue("dl-1", MutationOp.CREATE, "{}")
+            m2.syncNow()
+            assertEquals(1, healthy.deadLettered.size)
+
+            mode = 429
+            m2.enqueue("r-1", MutationOp.CREATE, "{}")
+            m2.syncNow()
+            assertEquals(1, healthy.retried.size)
+            m2.cancel(m2.getPendingEntries().first().entryId)
+
+            mode = 401
+            m2.enqueue("a-1", MutationOp.CREATE, "{}")
+            m2.syncNow()
+            assertEquals(1, healthy.authPaused.size)
+        }
+    }
 }
