@@ -5,7 +5,12 @@ package com.feathersailab.sync
  * Grown organically over several mobile releases without unit tests.
  * Do not break existing caller expectations when refactoring.
  */
-class LegacySyncManager {
+class LegacySyncManager(
+    private val clockProvider: () -> Long = { SyncServiceLocator.clock() },
+    private val idGeneratorProvider: () -> String = { SyncServiceLocator.idGenerator() },
+    private val storageProvider: () -> SyncStorage = { SyncServiceLocator.storage },
+    private val transportProvider: () -> SyncTransport = { SyncServiceLocator.transport }
+) {
 
     private val queue = mutableListOf<SyncEntry>()
     private val deadLetters = mutableListOf<DeadLetterEntry>()
@@ -22,7 +27,7 @@ class LegacySyncManager {
         private set
 
     init {
-        val savedPending = SyncServiceLocator.storage.loadPending()
+        val savedPending = storageProvider().loadPending()
         for (item in savedPending) {
             // Reset crashed IN_FLIGHT entries back to PENDING on cold boot
             if (item.state == EntryState.IN_FLIGHT) {
@@ -31,7 +36,7 @@ class LegacySyncManager {
             }
             queue.add(item)
         }
-        deadLetters.addAll(SyncServiceLocator.storage.loadDeadLetters())
+        deadLetters.addAll(storageProvider().loadDeadLetters())
     }
 
     fun addListener(listener: SyncListener) {
@@ -69,7 +74,7 @@ class LegacySyncManager {
             if (payload.isBlank()) "{}" else payload
         }
 
-        val now = SyncServiceLocator.clock()
+        val now = clockProvider()
 
         // Coalesce PENDING UPDATE for same entityId in-place (keeps createdAt & position, rotates clientMutationId)
         if (op == MutationOp.UPDATE) {
@@ -77,11 +82,11 @@ class LegacySyncManager {
                 val existing = queue[i]
                 if (existing.entityId == entityId && existing.op == MutationOp.UPDATE && existing.state == EntryState.PENDING) {
                     existing.payload = normalizedPayload
-                    existing.clientMutationId = SyncServiceLocator.idGenerator()
+                    existing.clientMutationId = idGeneratorProvider()
                     existing.attempts = 0
                     existing.isRetry = false
                     existing.nextAttemptAt = 0L
-                    SyncServiceLocator.storage.savePending(queue)
+                    storageProvider().savePending(queue)
                     return EnqueueResult.COALESCED
                 }
             }
@@ -104,8 +109,8 @@ class LegacySyncManager {
         }
 
         val entry = SyncEntry(
-            entryId = SyncServiceLocator.idGenerator(),
-            clientMutationId = SyncServiceLocator.idGenerator(),
+            entryId = idGeneratorProvider(),
+            clientMutationId = idGeneratorProvider(),
             entityId = entityId,
             op = op,
             payload = normalizedPayload,
@@ -113,7 +118,7 @@ class LegacySyncManager {
             createdAt = now
         )
         queue.add(entry)
-        SyncServiceLocator.storage.savePending(queue)
+        storageProvider().savePending(queue)
         return EnqueueResult.ENQUEUED
     }
 
@@ -123,7 +128,7 @@ class LegacySyncManager {
         val item = queue[idx]
         return if (item.state == EntryState.PENDING) {
             queue.removeAt(idx)
-            SyncServiceLocator.storage.savePending(queue)
+            storageProvider().savePending(queue)
             true
         } else {
             cancelledInFlight.add(entryId)
@@ -138,7 +143,7 @@ class LegacySyncManager {
                 item.nextAttemptAt = 0L
             }
         }
-        SyncServiceLocator.storage.savePending(queue)
+        storageProvider().savePending(queue)
     }
 
     fun syncNow(): SyncBatchSummary {
@@ -162,7 +167,7 @@ class LegacySyncManager {
         var abortedEarly = false
         var abortReason: String? = null
 
-        val now = SyncServiceLocator.clock()
+        val now = clockProvider()
         // Process high-priority items first, preserving FIFO within same priority
         val candidates = queue
             .filter { it.state == EntryState.PENDING && it.nextAttemptAt <= now }
@@ -173,7 +178,7 @@ class LegacySyncManager {
             if (!queue.any { it.entryId == item.entryId }) continue
 
             item.state = EntryState.IN_FLIGHT
-            SyncServiceLocator.storage.savePending(queue)
+            storageProvider().savePending(queue)
             processed++
 
             val req = HttpSyncRequest(
@@ -185,7 +190,7 @@ class LegacySyncManager {
             )
 
             val resp: HttpSyncResponse = try {
-                SyncServiceLocator.transport.send(req)
+                transportProvider().send(req)
             } catch (ex: Exception) {
                 HttpSyncResponse(statusCode = 0, body = ex.message ?: "NETWORK_ERROR", timedOut = true)
             }
@@ -193,17 +198,17 @@ class LegacySyncManager {
             // If cancelled while in flight, silently drop without firing callbacks
             if (cancelledInFlight.remove(item.entryId)) {
                 queue.removeAll { it.entryId == item.entryId }
-                SyncServiceLocator.storage.savePending(queue)
+                storageProvider().savePending(queue)
                 continue
             }
 
-            val currentNow = SyncServiceLocator.clock()
+            val currentNow = clockProvider()
 
             if (!resp.timedOut && resp.statusCode in 200..299) {
                 queue.removeAll { it.entryId == item.entryId }
                 consecutiveServerFailures = 0
                 lastErrorCode = null
-                SyncServiceLocator.storage.savePending(queue)
+                storageProvider().savePending(queue)
                 synced++
                 notifyListeners { it.onItemSynced(item.copy(), false) }
             } else if (!resp.timedOut && resp.statusCode == 409 && resp.body.contains("ALREADY_APPLIED")) {
@@ -211,7 +216,7 @@ class LegacySyncManager {
                 queue.removeAll { it.entryId == item.entryId }
                 consecutiveServerFailures = 0
                 lastErrorCode = null
-                SyncServiceLocator.storage.savePending(queue)
+                storageProvider().savePending(queue)
                 synced++
                 deduplicated++
                 notifyListeners { it.onItemSynced(item.copy(), true) }
@@ -220,7 +225,7 @@ class LegacySyncManager {
                 item.state = EntryState.PENDING
                 isPausedForAuth = true
                 lastErrorCode = 401
-                SyncServiceLocator.storage.savePending(queue)
+                storageProvider().savePending(queue)
                 notifyListeners { it.onAuthPaused(item.copy()) }
                 abortedEarly = true
                 abortReason = "AUTH_401"
@@ -237,7 +242,7 @@ class LegacySyncManager {
                 }
                 item.nextAttemptAt = currentNow + delayMs
                 item.lastError = "HTTP_429"
-                SyncServiceLocator.storage.savePending(queue)
+                storageProvider().savePending(queue)
                 retried++
                 notifyListeners { it.onItemRetryScheduled(item.copy(), delayMs, 429) }
             } else if (!resp.timedOut && resp.statusCode in 400..499) {
@@ -251,8 +256,8 @@ class LegacySyncManager {
                     failedAt = currentNow
                 )
                 deadLetters.add(dl)
-                SyncServiceLocator.storage.savePending(queue)
-                SyncServiceLocator.storage.saveDeadLetters(deadLetters)
+                storageProvider().savePending(queue)
+                storageProvider().saveDeadLetters(deadLetters)
                 deadLettered++
                 notifyListeners { it.onItemDeadLettered(dl) }
             } else {
@@ -272,8 +277,8 @@ class LegacySyncManager {
                         failedAt = currentNow
                     )
                     deadLetters.add(dl)
-                    SyncServiceLocator.storage.savePending(queue)
-                    SyncServiceLocator.storage.saveDeadLetters(deadLetters)
+                    storageProvider().savePending(queue)
+                    storageProvider().saveDeadLetters(deadLetters)
                     deadLettered++
                     notifyListeners { it.onItemDeadLettered(dl) }
                 } else {
@@ -282,7 +287,7 @@ class LegacySyncManager {
                     val delayMs = if (rawDelay > 30_000L) 30_000L else rawDelay
                     item.nextAttemptAt = currentNow + delayMs
                     item.lastError = if (resp.timedOut) "TIMEOUT" else "HTTP_${resp.statusCode}"
-                    SyncServiceLocator.storage.savePending(queue)
+                    storageProvider().savePending(queue)
                     retried++
                     notifyListeners { it.onItemRetryScheduled(item.copy(), delayMs, lastErrorCode) }
                 }
